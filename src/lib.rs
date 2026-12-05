@@ -1,4 +1,4 @@
-//! A safe, idiomatic Rust library to obtain Windows `TrustedInstaller` privileges.
+//! Elevate-TI.
 
 pub mod elevation;
 pub mod error;

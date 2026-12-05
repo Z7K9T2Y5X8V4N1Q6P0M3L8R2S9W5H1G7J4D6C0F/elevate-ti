@@ -2,7 +2,7 @@
 name = "elevate-ti"
 version = "0.20.2"
 edition = "2024"
-description = "A safe, idiomatic Rust library to obtain Windows TrustedInstaller privileges"
+description = "Tiny wrapper around Win32 APIs to spawn a process as TrustedInstaller"
 readme = "README.md"
 repository = "https://github.com/Z7K9T2Y5X8V4N1Q6P0M3L8R2S9W5H1G7J4D6C0F/elevate-ti"
 license = "MIT OR Apache-2.0"
