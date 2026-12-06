@@ -85,7 +85,46 @@ impl Drop for Service {
 }
 
 impl Service {
-    /// Ensure the service is running and wait until it enters `SERVICE_RUNNING`, returning its PID.
+    /// Starts the service (if stopped) and waits until it is `SERVICE_RUNNING`, returning its PID.
+    ///
+    /// Why this loop isn't just a simple "start once and wait for `SERVICE_RUNNING`":
+    ///   1. Windows SCM lags behind: right after `StartServiceW` succeeds, querying the service
+    ///      can still return `SERVICE_STOPPED` for a short moment before it switches to
+    ///      `SERVICE_START_PENDING`. If we failed immediately on seeing `SERVICE_STOPPED` again,
+    ///      healthy startups would randomly fail—so we allow a 1.5s grace window (`STOPPED_GRACE`).
+    ///   2. Slow but healthy startups: while starting up, a service bumps `dwCheckPoint` to tell
+    ///      Windows "I'm still making progress". Whenever `dwCheckPoint` increases, we push
+    ///      `deadline` forward so a busy machine doesn't time out a service that is actually working.
+    ///
+    /// Polling state machine (returns `ServiceTimeout` at the top once `Instant::now() >= deadline`):
+    /// │
+    /// ├── `SERVICE_RUNNING`
+    /// │    └──> Done—return `Ok(status.dwProcessId)` immediately
+    /// │
+    /// ├── `SERVICE_STOPPED` (decided by `match stopped_since`)
+    /// │    ├──> First time (`None` && `!start_attempted`):
+    /// │    │    ├──> Call `try_start()` (ignores `ERROR_SERVICE_ALREADY_RUNNING` if another
+    /// │    │    │    process beat us to starting it)
+    /// │    │    └──> Set `start_attempted = true` and `stopped_since = Some(Instant::now())` (arms 1.5s clock)
+    /// │    ├──> Within 1.5s (`Some(grace_start)` && `elapsed() < 1.5s`):
+    /// │    │    └──> Do nothing and keep polling—gives SCM time to reflect `SERVICE_START_PENDING`
+    /// │    └──> Once past 1.5s (arm #2 stops matching), OR if it hit `START_PENDING` (which set
+    /// │         `stopped_since = None`, so arm #1/#2 both miss) and then crashed back to `STOPPED`:
+    /// │         └──> Drops into `_` and returns `Err(ServiceFailed { exit_code, service_exit_code })`
+    /// │
+    /// ├── `SERVICE_START_PENDING`
+    /// │    ├──> Clear `stopped_since = None` so a crash back to `SERVICE_STOPPED` hits `_`
+    /// │    │    and fails immediately instead of waiting another 1.5s
+    /// │    └──> If `dwCheckPoint` grew -> save `last_checkpoint` and reset `deadline = now + timeout`
+    /// │         (if the service hangs here and stops bumping `dwCheckPoint`, `deadline` runs out
+    /// │          and triggers `ServiceTimeout`)
+    /// │
+    /// └── Sleep before the next `QueryServiceStatusEx` poll
+    ///      ├──> Still waiting in `STOPPED` grace (`stopped_since.is_some()`) -> poll fast every 250ms
+    ///      ├──> Service is `START_PENDING` (`stopped_since.is_none()`)      -> `(dwWaitHint / 10).clamp(1000, 3000)` ms
+    ///      └──> Check `remaining = deadline - now` before sleeping:
+    ///           ├──> `remaining == 0` -> `continue` right away to trigger `ServiceTimeout` (don't sleep)
+    ///           └──> `remaining > 0`  -> sleep `target_interval.min(remaining)` so we never oversleep
     pub fn start_and_wait(&self, timeout: Duration) -> Result<u32, ElevateError> {
         let mut deadline = Instant::now() + timeout;
         let mut start_attempted = false;
@@ -126,7 +165,7 @@ impl Service {
                         start_attempted = true;
                         stopped_since = Some(Instant::now());
                     }
-                    Some(start_time) if start_time.elapsed() < STOPPED_GRACE => {}
+                    Some(grace_start) if grace_start.elapsed() < STOPPED_GRACE => {}
                     _ => {
                         return Err(ElevateError::ServiceFailed {
                             name: self.name.clone(),
