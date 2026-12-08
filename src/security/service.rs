@@ -87,16 +87,19 @@ impl Drop for Service {
 impl Service {
     /// Starts the service (if stopped) and waits until it is `SERVICE_RUNNING`, returning its PID.
     ///
-    /// Why this loop isn't just a simple "start once and wait for `SERVICE_RUNNING`":
-    ///   1. Windows SCM lags behind: right after `StartServiceW` succeeds, querying the service
-    ///      can still return `SERVICE_STOPPED` for a short moment before it switches to
-    ///      `SERVICE_START_PENDING`. If we failed immediately on seeing `SERVICE_STOPPED` again,
-    ///      healthy startups would randomly fail—so we allow a 1.5s grace window (`STOPPED_GRACE`).
-    ///   2. Slow but healthy startups: while starting up, a service bumps `dwCheckPoint` to tell
-    ///      Windows "I'm still making progress". Whenever `dwCheckPoint` increases, we push
-    ///      `deadline` forward so a busy machine doesn't time out a service that is actually working.
+    /// # Why this loop isn't just a simple "start once and wait for `SERVICE_RUNNING`"
     ///
-    /// Polling state machine (returns `ServiceTimeout` at the top once `Instant::now() >= deadline`):
+    /// 1. Windows SCM lags behind: right after `StartServiceW` succeeds, querying the service
+    ///    can still return `SERVICE_STOPPED` for a short moment before it switches to
+    ///    `SERVICE_START_PENDING`. If we failed immediately on seeing `SERVICE_STOPPED` again,
+    ///    healthy startups would randomly fail—so we allow a 1.5s grace window (`STOPPED_GRACE`).
+    /// 2. Slow but healthy startups: while starting up, a service bumps `dwCheckPoint` to tell
+    ///    Windows "I'm still making progress". Whenever `dwCheckPoint` increases, we push
+    ///    `deadline` forward so a busy machine doesn't time out a service that is actually working.
+    ///
+    /// # Polling state machine (returns `ServiceTimeout` at the top once `Instant::now() >= deadline`)
+    ///
+    /// ```text
     /// │
     /// ├── `SERVICE_RUNNING`
     /// │    └──> Done—return `Ok(status.dwProcessId)` immediately
@@ -125,6 +128,7 @@ impl Service {
     ///      └──> Check `remaining = deadline - now` before sleeping:
     ///           ├──> `remaining == 0` -> `continue` right away to trigger `ServiceTimeout` (don't sleep)
     ///           └──> `remaining > 0`  -> sleep `target_interval.min(remaining)` so we never oversleep
+    /// ```
     pub fn start_and_wait(&self, timeout: Duration) -> Result<u32, ElevateError> {
         let mut deadline = Instant::now() + timeout;
         let mut start_attempted = false;

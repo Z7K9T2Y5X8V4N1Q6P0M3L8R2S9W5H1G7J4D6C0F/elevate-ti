@@ -219,18 +219,20 @@ impl Token {
 
     /// Reads this token's mandatory integrity level (e.g. Medium `0x2000`, High `0x3000`, System `0x4000`).
     ///
-    /// Why this looks like SID parsing instead of reading a simple number:
-    ///   Windows doesn't return integrity level as a plain integer; it wraps it inside a
-    ///   special SID shaped like `S-1-16-<level>` (for example, `S-1-16-16384` for `SYSTEM`,
-    ///   where `16384` == `0x4000`).
+    /// # Why this looks like SID parsing instead of reading a simple number
     ///
-    ///   How we extract `<level>` from the `TOKEN_MANDATORY_LABEL` buffer:
-    ///   1. Check `sid` is non-null and passes `IsValidSid()`
-    ///   2. Read `count` via `GetSidSubAuthorityCount()` (number of segments after `S-1-16-`)
-    ///   3. Make sure `count > 0` (otherwise `count - 1` would underflow)
-    ///   4. Grab the very last segment (`count - 1`) via `GetSidSubAuthority()`—that's the level RID
+    /// Windows doesn't return integrity level as a plain integer; it wraps it inside a
+    /// special SID shaped like `S-1-16-<level>` (for example, `S-1-16-16384` for `SYSTEM`,
+    /// where `16384` == `0x4000`).
     ///
-    ///   (If any of these pointer/bounds checks fail, the SID from Windows is malformed -> `InvalidSid`)
+    /// # How we extract `<level>` from the `TOKEN_MANDATORY_LABEL` buffer
+    ///
+    /// 1. Check `sid` is non-null and passes `IsValidSid()`
+    /// 2. Read `count` via `GetSidSubAuthorityCount()` (number of segments after `S-1-16-`)
+    /// 3. Make sure `count > 0` (otherwise `count - 1` would underflow)
+    /// 4. Grab the very last segment (`count - 1`) via `GetSidSubAuthority()`—that's the level RID
+    ///
+    /// (If any of these pointer/bounds checks fail, the SID from Windows is malformed -> `InvalidSid`)
     pub(crate) fn integrity_level(&self) -> Result<u32, ElevateError> {
         let buf = self.query_info_buffer(TokenIntegrityLevel)?;
         let label: &TOKEN_MANDATORY_LABEL = Self::cast_buffer(&buf);
@@ -373,33 +375,35 @@ impl Token {
     /// Fetches variable-size token info (like groups or privileges) from Windows.
     ///
     /// We don't know how big the list is beforehand, so we call `GetTokenInformation` twice:
-    ///   - First with an empty (`None`, 0-byte) buffer on purpose—Windows fails with
-    ///     `ERROR_INSUFFICIENT_BUFFER` and tells us the exact `bytes_needed`.
-    ///   - Then we allocate the buffer and call it again to actually copy the data in.
     ///
-    /// Why `Vec<usize>` and `div_ceil` instead of `Vec<u8>`:
-    ///   Callers later cast this buffer directly into Win32 structs like `TOKEN_USER`:
+    /// - First with an empty (`None`, 0-byte) buffer on purpose—Windows fails with
+    ///   `ERROR_INSUFFICIENT_BUFFER` and tells us the exact `bytes_needed`.
+    /// - Then we allocate the buffer and call it again to actually copy the data in.
     ///
-    ///   ```text
-    ///   struct TOKEN_USER { User: SID_AND_ATTRIBUTES }
-    ///   struct SID_AND_ATTRIBUTES {
-    ///       Sid: PSID,       // <-- 8-byte pointer on 64-bit (dictates struct alignment!)
-    ///       Attributes: u32, // <-- 4-byte int
-    ///   }
-    ///   ```
+    /// # Why `Vec<usize>` and `div_ceil` instead of `Vec<u8>`
     ///
-    ///   Almost none of these structs are pure `u8` bytes—they are a mix of `u32`, `u64`, and
-    ///   pointers. Because a struct's alignment is dictated by its largest field (the pointer,
-    ///   which is `usize` width), casting a 1-byte-aligned `Vec<u8>` via `&*buf.as_ptr().cast::<T>()`
-    ///   is like trying to jam an 8-byte plug into a misaligned 1-byte socket—it triggers UB or a
-    ///   misaligned panic on cast. Allocating `Vec<usize>` matches pointer alignment in one shot,
-    ///   cleanly covering all of these mixed structs.
+    /// Callers later cast this buffer directly into Win32 structs like `TOKEN_USER`:
     ///
-    ///   Because `vec![0; count]` allocates in `usize` blocks rather than single bytes, we divide
-    ///   `bytes_needed` by `size_of::<usize>()` and round up with `div_ceil`. For example, if
-    ///   Windows asks for 20 bytes on 64-bit, 20 / 8 gives 2 blocks (only 16 bytes—too small!),
-    ///   whereas `div_ceil` sees the leftover 4 bytes and adds 1 extra block (3 blocks = 24 bytes)
-    ///   so it always fits.
+    /// ```text
+    /// struct TOKEN_USER { User: SID_AND_ATTRIBUTES }
+    /// struct SID_AND_ATTRIBUTES {
+    ///     Sid: PSID,       // <-- 8-byte pointer on 64-bit (dictates struct alignment!)
+    ///     Attributes: u32, // <-- 4-byte int
+    /// }
+    /// ```
+    ///
+    /// Almost none of these structs are pure `u8` bytes—they are a mix of `u32`, `u64`, and
+    /// pointers. Because a struct's alignment is dictated by its largest field (the pointer,
+    /// which is `usize` width), casting a 1-byte-aligned `Vec<u8>` via `&*buf.as_ptr().cast::<T>()`
+    /// is like trying to jam an 8-byte plug into a misaligned 1-byte socket—it triggers UB or a
+    /// misaligned panic on cast. Allocating `Vec<usize>` matches pointer alignment in one shot,
+    /// cleanly covering all of these mixed structs.
+    ///
+    /// Because `vec![0; count]` allocates in `usize` blocks rather than single bytes, we divide
+    /// `bytes_needed` by `size_of::<usize>()` and round up with `div_ceil`. For example, if
+    /// Windows asks for 20 bytes on 64-bit, 20 / 8 gives 2 blocks (only 16 bytes—too small!),
+    /// whereas `div_ceil` sees the leftover 4 bytes and adds 1 extra block (3 blocks = 24 bytes)
+    /// so it always fits.
     fn query_info_buffer(
         &self,
         class: TOKEN_INFORMATION_CLASS,

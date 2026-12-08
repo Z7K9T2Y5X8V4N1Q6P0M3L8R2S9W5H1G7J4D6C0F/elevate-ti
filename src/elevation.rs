@@ -164,16 +164,22 @@ impl Elevator {
 
     /// Gets a ready-to-use `TrustedInstaller` primary token for spawning processes.
     ///
-    /// Why we can't grab `TrustedInstaller` directly as an Administrator:
-    ///   `TrustedInstaller.exe` runs in Session 0 (the invisible background session with no
-    ///   desktop). Even an elevated Admin does not have `SeTcbPrivilege` ("Act as part of the OS"),
-    ///   so Admin alone cannot open `TrustedInstaller`'s token and move it into a user's desktop
-    ///   session (like Session 1).
-    ///   Instead, we use a 2-hop relay:
-    ///   Admin -> temporarily borrow a `SYSTEM` token from Session 0 (which HAS `SeTcbPrivilege`)
-    ///         -> copy `TrustedInstaller`'s token and move it to the target session -> switch back to Admin.
+    /// # Why we can't grab `TrustedInstaller` directly as an Administrator
     ///
-    /// Step-by-step elevation flow:
+    /// `TrustedInstaller.exe` runs in Session 0 (the invisible background session with no
+    /// desktop). Even an elevated Admin does not have `SeTcbPrivilege` ("Act as part of the OS"),
+    /// so Admin alone cannot open `TrustedInstaller`'s token and move it into a user's desktop
+    /// session (like Session 1).
+    /// Instead, we use a 2-hop relay:
+    ///
+    /// ```text
+    /// Admin -> temporarily borrow a `SYSTEM` token from Session 0 (which HAS `SeTcbPrivilege`)
+    ///       -> copy `TrustedInstaller`'s token and move it to the target session -> switch back to Admin.
+    /// ```
+    ///
+    /// # Step-by-step elevation flow
+    ///
+    /// ```text
     /// │
     /// ├── 1. Check Admin & turn on the two privileges our own process needs
     /// │    ├──> Must be an elevated Admin (otherwise return `AdministratorRequired` right away)
@@ -204,6 +210,7 @@ impl Elevator {
     /// │
     /// └── 6. Save what we actually used (`pivot_pid`, process name, `ti_pid`, final session)
     ///      └──> Attach that `ElevationReport` and return the `TrustedInstaller` primary `Token`
+    /// ```
     pub fn acquire_primary_token(&self) -> Result<Token, ElevateError> {
         let current_token = Token::current()?;
         if !current_token.is_elevated_admin()? {
@@ -266,24 +273,27 @@ impl Elevator {
 
     /// Finds a running Session 0 `SYSTEM` process we can safely borrow a token from.
     ///
-    /// Why we don't just grab the first `SYSTEM` process we see:
-    ///   1. Many `SYSTEM` processes are locked down: modern Windows protects processes like
-    ///      `lsass.exe` and `wininit.exe` with PPL, so even an Admin with `SeDebugPrivilege`
-    ///      gets `Access Denied`. We try `services.exe` first because it is normally open to us.
-    ///   2. PID reuse race (TOCTOU): a `pid` can be reassigned to a completely different process
-    ///      the moment the original one exits. So `inspect_candidate_process()` opens a single
-    ///      `process` handle and locks both the path check and token extraction onto that exact
-    ///      same handle—never reopening `pid` between steps. An open handle stays bound to the
-    ///      original process even if it exits, so the process we verify is guaranteed to be the
-    ///      same one whose token we take.
-    ///   3. Path spoofing: normal DOS paths like `C:\Windows\System32` can be tricked with
-    ///      `subst` drives, junctions, or symlinks. Comparing kernel NT device paths
-    ///      (`\Device\HarddiskVolumeX\Windows\System32`) guarantees the binary truly lives
-    ///      directly inside `System32`.
+    /// # Why we don't just grab the first `SYSTEM` process we see
     ///
-    /// The search runs in two passes (after resolving the real NT path of `System32`):
+    /// 1. Many `SYSTEM` processes are locked down: modern Windows protects processes like
+    ///    `lsass.exe` and `wininit.exe` with PPL, so even an Admin with `SeDebugPrivilege`
+    ///    gets `Access Denied`. We try `services.exe` first because it is normally open to us.
+    /// 2. PID reuse race (TOCTOU): a `pid` can be reassigned to a completely different process
+    ///    the moment the original one exits. So `inspect_candidate_process()` opens a single
+    ///    `process` handle and locks both the path check and token extraction onto that exact
+    ///    same handle—never reopening `pid` between steps. An open handle stays bound to the
+    ///    original process even if it exits, so the process we verify is guaranteed to be the
+    ///    same one whose token we take.
+    /// 3. Path spoofing: normal DOS paths like `C:\Windows\System32` can be tricked with
+    ///    `subst` drives, junctions, or symlinks. Comparing kernel NT device paths
+    ///    (`\Device\HarddiskVolumeX\Windows\System32`) guarantees the binary truly lives
+    ///    directly inside `System32`.
     ///
-    /// Pass 1: Fast path — look for `self.preferred_system_process` (default: `services.exe`)
+    /// # The search runs in two passes (after resolving the real NT path of `System32`)
+    ///
+    /// ## Pass 1: Fast path — look for `self.preferred_system_process` (default: `services.exe`)
+    ///
+    /// ```text
     /// │
     /// ├── 1. Walk `ProcessSnapshot` and match names without allocating (`eq_ignore_ascii_case`)
     /// │    └──> Record every matching PID in `checked_pids` so Pass 2 won't inspect it twice
@@ -295,9 +305,11 @@ impl Elevator {
     ///      │    `Local System` SID, Session 0, not restricted, `SYSTEM` integrity, has `SeImpersonatePrivilege`
     ///      ├──> All pass -> return `SystemPivot` immediately (holding the already-opened token)
     ///      └──> Failed   -> save the reason into `diagnostics` and keep searching
+    /// ```
     ///
+    /// ## Pass 2: Fallback — scan every other running process (only if Pass 1 found nothing usable)
     ///
-    /// Pass 2: Fallback — scan every other running process (only if Pass 1 found nothing usable)
+    /// ```text
     /// │
     /// ├── 1. Take a fresh `ProcessSnapshot`
     /// │    └──> Skip kernel pseudo-PIDs (`<= 4`), our own `current_pid`, and `checked_pids`
@@ -307,6 +319,7 @@ impl Elevator {
     ///      ├──> `NotSystemSid` or `NotInSystem32` -> drop silently (normal user apps always fail
     ///      │    these; logging hundreds of them would bury the real errors)
     ///      └──> Other failures (e.g. `AccessDenied` from PPL/EDR) -> save into `diagnostics`
+    /// ```
     ///
     /// If neither pass finds a usable process, returns `NoViableSystemProcess { diagnostics }`.
     fn resolve_system_process(&self) -> Result<SystemPivot, ElevateError> {
@@ -412,14 +425,16 @@ fn inspect_candidate_process(
 ///
 /// Only called in `Interactive` mode (`Headless` skips this and stays in Session 0).
 ///
-/// Why `CallerSession` fails when called from Session 0 (background services / CI):
-///   Session 0 has no screen or desktop. Running in Session 0 with `CallerSession` means
-///   "pop up a window in my current session (which has no screen)"—a dead end, so we fail
-///   immediately with `SessionZeroNotSupported` instead of launching an invisible window.
-///   From Session 0, you have 3 valid options:
-///   - `ExecutionContext::Headless`       -> no window needed, stay in Session 0
-///   - `SessionTarget::AnyInteractive`    -> find a logged-in user's desktop and show it there
-///   - `SessionTarget::Explicit(id)`      -> target a specific desktop session ID manually
+/// # Why `CallerSession` fails when called from Session 0 (background services / CI)
+///
+/// Session 0 has no screen or desktop. Running in Session 0 with `CallerSession` means
+/// "pop up a window in my current session (which has no screen)"—a dead end, so we fail
+/// immediately with `SessionZeroNotSupported` instead of launching an invisible window.
+/// From Session 0, you have 3 valid options:
+///
+/// - `ExecutionContext::Headless`       -> no window needed, stay in Session 0
+/// - `SessionTarget::AnyInteractive`    -> find a logged-in user's desktop and show it there
+/// - `SessionTarget::Explicit(id)`      -> target a specific desktop session ID manually
 fn resolve_session(token: &Token, session_target: &SessionTarget) -> Result<u32, ElevateError> {
     match session_target {
         SessionTarget::CallerSession => {
@@ -436,21 +451,29 @@ fn resolve_session(token: &Token, session_target: &SessionTarget) -> Result<u32,
 
 /// Finds an active desktop Session ID that actually has a logged-in user (used by `SessionTarget::AnyInteractive`).
 ///
-/// Why checking `WTSActive` alone isn't enough:
-///   A session can be `WTSActive` even when it's just sitting on a lock screen or login prompt
-///   with nobody logged in yet. We don't care *who* the user is—we just check `WTSUserName`
-///   is non-empty to prove a real user is actually in that session before we try to pop a window there.
+/// # Why checking `WTSActive` alone isn't enough
 ///
-/// Why we keep a `candidate` instead of returning the first valid session:
-///   `WTSEnumerateSessionsW` does not guarantee order. For example, the list might look like:
-///     [0] Session 0 -> not `WTSActive` (skipped)
-///     [1] Session 2 -> RDP session, `WTSActive` + logged in, but != `console_session_id`
-///     [2] Session 1 -> physical monitor, `WTSActive` + logged in, == `console_session_id`
-///   If we returned early at `[1]`, we'd miss the physical console sitting at `[2]`. So we save
-///   the first non-console match (`Session 2`) as a fallback `candidate` and keep scanning; if
-///   the physical console never shows up, we fall back to `candidate` after the loop.
+/// A session can be `WTSActive` even when it's just sitting on a lock screen or login prompt
+/// with nobody logged in yet. We don't care *who* the user is—we just check `WTSUserName`
+/// is non-empty to prove a real user is actually in that session before we try to pop a window there.
 ///
-/// How the scan picks the Session ID:
+/// # Why we keep a `candidate` instead of returning the first valid session
+///
+/// `WTSEnumerateSessionsW` does not guarantee order. For example, the list might look like:
+///
+/// ```text
+/// [0] Session 0 -> not `WTSActive` (skipped)
+/// [1] Session 2 -> RDP session, `WTSActive` + logged in, but != `console_session_id`
+/// [2] Session 1 -> physical monitor, `WTSActive` + logged in, == `console_session_id`
+/// ```
+///
+/// If we returned early at `[1]`, we'd miss the physical console sitting at `[2]`. So we save
+/// the first non-console match (`Session 2`) as a fallback `candidate` and keep scanning; if
+/// the physical console never shows up, we fall back to `candidate` after the loop.
+///
+/// # How the scan picks the Session ID
+///
+/// ```text
 /// │
 /// ├── 1. Call `WTSEnumerateSessionsW` to list all sessions on the machine
 /// │    └──> Wrap the returned pointer in `WtsMemoryGuard` so `WTSFreeMemory` always runs on exit
@@ -469,6 +492,7 @@ fn resolve_session(token: &Token, session_target: &SessionTarget) -> Result<u32,
 /// │    │    └──> `Err(e)`    -> query failed, save error in `diagnostics`
 /// │
 /// └── 4. After the loop, return `candidate` if we found one; otherwise `NoInteractiveSession { diagnostics }`
+/// ```
 fn find_any_interactive_session() -> Result<u32, ElevateError> {
     let mut session_info_ptr = std::ptr::null_mut();
     let mut count = 0u32;

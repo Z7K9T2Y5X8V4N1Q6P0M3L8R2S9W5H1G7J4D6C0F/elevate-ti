@@ -1,4 +1,4 @@
-//! Elevate-TI.
+//! Tiny wrapper around Win32 APIs to spawn a process as `TrustedInstaller`.
 
 pub mod elevation;
 pub mod error;
